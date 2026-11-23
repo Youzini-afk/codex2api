@@ -57,6 +57,13 @@ func main() {
 		log.Fatalf("加载核心环境配置失败 (请检查 .env 文件): %v", err)
 	}
 	proxy.ConfigureDownstreamKeepaliveFromEnv()
+	if err := proxy.ConfigureCodexIdentityTimeFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex identity UUIDv7 time cutoff: %d (0 = legacy)", proxy.CodexIdentityV2FromUnixMilli())
+	if err := proxy.ValidateCodexInstallationPins(); err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("物理层配置加载成功: port=%d, database=%s, cache=%s, tz=%s", cfg.Port, cfg.Database.Label(), cfg.Cache.Label(), time.Local)
 
 	// 2. 初始化数据库
@@ -90,132 +97,132 @@ func main() {
 		// 初次运行，保存初始安全设置到数据库
 		log.Printf("初次运行，初始化系统默认设置...")
 		settings = &database.SystemSettings{
-			SiteName:                           database.DefaultSiteName,
-			MaxConcurrency:                     2,
-			CodexTelemetryEnabled:              false,
-			GlobalRPM:                          0,
-			TestModel:                          auth.DefaultTestModel,
-			TestContent:                        auth.DefaultTestContent,
-			TestConcurrency:                    50,
-			MaxRateLimitRetries:                1,
-			BackgroundRefreshIntervalMinutes:   2,
-			UsageProbeMaxAgeMinutes:            10,
-			UsageProbeConcurrency:              16,
+			SiteName:                          database.DefaultSiteName,
+			MaxConcurrency:                    2,
+			CodexTelemetryEnabled:             false, // 实验性:模拟遥测默认不外发,由部署者显式开启
+			GlobalRPM:                         0,
+			TestModel:                         auth.DefaultTestModel,
+			TestContent:                       auth.DefaultTestContent,
+			TestConcurrency:                   50,
+			MaxRateLimitRetries:               1,
+			BackgroundRefreshIntervalMinutes:  2,
+			UsageProbeMaxAgeMinutes:           10,
+			UsageProbeConcurrency:             16,
+			RecoveryProbeIntervalMinutes:      30,
+			LazyMode:                          false,
+			ProxyURL:                          "",
+			PgMaxConns:                        50,
+			RedisPoolSize:                     30,
+			AutoCleanUnauthorized:             false,
+			AutoCleanRateLimited:              false,
+			PromptFilterMode:                  recommendedPromptFilter.Mode,
+			PromptFilterThreshold:             recommendedPromptFilter.Threshold,
+			PromptFilterStrictThreshold:       recommendedPromptFilter.StrictThreshold,
+			PromptFilterStrictTerminalEnabled: recommendedPromptFilter.StrictTerminalEnabled,
+			PromptFilterAdvancedConfig:        promptfilter.MarshalAdvancedConfig(recommendedPromptFilter.Advanced),
+			PromptFilterLogMatches:            true,
+			PromptFilterMaxTextLength:         81920,
+			PromptFilterCustomPatterns:        "[]",
+			PromptFilterDisabledPatterns:      "[]",
+			ClientCompatMode:                  proxy.ClientCompatModePreserve,
+			CodexMinCLIVersion:                "0.170.0",
+			UsageLogMode:                      database.UsageLogModeFull,
+			UsageLogBatchSize:                 200,
+			UsageLogFlushIntervalSeconds:      5,
+			StreamFlushPolicy:                 proxy.StreamFlushPolicyImmediate,
+			StreamFlushIntervalMS:             20,
+			FirstTokenMode:                    proxy.FirstTokenModeLoose,
+			FirstTokenTimeoutSeconds:          0,
+			BillingTierPolicy:                 proxy.NormalizeBillingTierPolicy(os.Getenv("CODEX_BILLING_TIER_POLICY")),
+			ImageStorageConfig:                "{}",
+			PublicKeyUsagePageEnabled:         true,
+			PublicImageStudioPageEnabled:      true,
+			ShowUpstreamModelMismatch:         true,
+			CodexWSHideUpstreamErrors:         true,
+			CodexWSSilentRetryEnabled:         true,
+			CodexWSSilentMaxRetries:           2,
+			CodexWSStatelessSlots:             proxy.DefaultRuntimeSettings().CodexWSStatelessSlots,
+			CodexWSDownstreamKeepaliveSlots:   database.DefaultCodexWSDownstreamKeepaliveSlots,
+			CodexContinueMaxRounds:            8,
+			AutoPause5hGuardBandPercent:       5,
+			AutoPause5hGuardConcurrency:       1,
+			SmartPacingMinConcurrency:         1,
+			SmartPacingWindows:                "5h,7d",
+			AutoResetCreditsBeforeExpiryMin:   60,
+			UTLSShutdownTimeoutMinutes:        30,
 			UsageProbeResponsesFallbackEnabled: true,
-			RecoveryProbeIntervalMinutes:       30,
-			LazyMode:                           false,
-			ProxyURL:                           "",
-			PgMaxConns:                         50,
-			RedisPoolSize:                      30,
-			AutoCleanUnauthorized:              false,
-			AutoCleanRateLimited:               false,
-			PromptFilterMode:                   recommendedPromptFilter.Mode,
-			PromptFilterThreshold:              recommendedPromptFilter.Threshold,
-			PromptFilterStrictThreshold:        recommendedPromptFilter.StrictThreshold,
-			PromptFilterStrictTerminalEnabled:  recommendedPromptFilter.StrictTerminalEnabled,
-			PromptFilterAdvancedConfig:         promptfilter.MarshalAdvancedConfig(recommendedPromptFilter.Advanced),
-			PromptFilterLogMatches:             true,
-			PromptFilterMaxTextLength:          81920,
-			PromptFilterCustomPatterns:         "[]",
-			PromptFilterDisabledPatterns:       "[]",
-			ClientCompatMode:                   proxy.ClientCompatModePreserve,
-			CodexMinCLIVersion:                 "0.160.0",
-			UsageLogMode:                       database.UsageLogModeFull,
-			UsageLogBatchSize:                  200,
-			UsageLogFlushIntervalSeconds:       5,
-			StreamFlushPolicy:                  proxy.StreamFlushPolicyImmediate,
-			StreamFlushIntervalMS:              20,
-			FirstTokenMode:                     proxy.FirstTokenModeLoose,
-			FirstTokenTimeoutSeconds:           0,
-			BillingTierPolicy:                  proxy.NormalizeBillingTierPolicy(os.Getenv("CODEX_BILLING_TIER_POLICY")),
-			ImageStorageConfig:                 "{}",
-			PublicKeyUsagePageEnabled:          true,
-			PublicImageStudioPageEnabled:       true,
-			CodexWSHideUpstreamErrors:          true,
-			CodexWSSilentRetryEnabled:          true,
-			CodexWSSilentMaxRetries:            2,
 			CodexFastModelAliasEnabled:         true,
 			CodexReasoningEffortAliasEnabled:   true,
 			CodexFastTierInterceptEnabled:      false,
 			CodexWSSizeRouterEnabled:           true,
 			CodexWSBusyAcquireMaxWaitSec:       30,
 			CodexWSBusyPatienceSec:             2,
-			CodexContinueMaxRounds:             8,
 			CodexCLIVersionSyncEnabled:         true,
 			CodexCLIVersionSyncIntervalHours:   12,
-			AutoPause5hGuardBandPercent:        5,
-			AutoPause5hGuardConcurrency:        1,
-			SmartPacingMinConcurrency:          1,
-			SmartPacingWindows:                 "5h,7d",
-			AutoResetCreditsBeforeExpiryMin:    60,
-			UTLSShutdownTimeoutMinutes:         30,
-			ShowUpstreamModelMismatch:          true,
-			CodexWSStatelessSlots:              proxy.DefaultRuntimeSettings().CodexWSStatelessSlots,
-			CodexWSDownstreamKeepaliveSlots:    database.DefaultCodexWSDownstreamKeepaliveSlots,
 		}
 		_ = db.UpdateSystemSettings(context.Background(), settings)
 	} else if err != nil {
 		log.Printf("警告: 读取系统设置失败: %v，将采用安全后备策略", err)
 		settings = &database.SystemSettings{
-			SiteName:                           database.DefaultSiteName,
-			MaxConcurrency:                     2,
-			CodexTelemetryEnabled:              false,
-			GlobalRPM:                          0,
-			TestModel:                          auth.DefaultTestModel,
-			TestContent:                        auth.DefaultTestContent,
-			TestConcurrency:                    50,
-			MaxRateLimitRetries:                1,
-			BackgroundRefreshIntervalMinutes:   2,
-			UsageProbeMaxAgeMinutes:            10,
-			UsageProbeConcurrency:              16,
+			SiteName:                          database.DefaultSiteName,
+			MaxConcurrency:                    2,
+			CodexTelemetryEnabled:             false, // 实验性:模拟遥测默认不外发,由部署者显式开启
+			GlobalRPM:                         0,
+			TestModel:                         auth.DefaultTestModel,
+			TestContent:                       auth.DefaultTestContent,
+			TestConcurrency:                   50,
+			MaxRateLimitRetries:               1,
+			BackgroundRefreshIntervalMinutes:  2,
+			UsageProbeMaxAgeMinutes:           10,
+			UsageProbeConcurrency:             16,
+			RecoveryProbeIntervalMinutes:      30,
+			LazyMode:                          false,
+			PgMaxConns:                        50,
+			RedisPoolSize:                     30,
+			PromptFilterMode:                  recommendedPromptFilter.Mode,
+			PromptFilterThreshold:             recommendedPromptFilter.Threshold,
+			PromptFilterStrictThreshold:       recommendedPromptFilter.StrictThreshold,
+			PromptFilterStrictTerminalEnabled: recommendedPromptFilter.StrictTerminalEnabled,
+			PromptFilterAdvancedConfig:        promptfilter.MarshalAdvancedConfig(recommendedPromptFilter.Advanced),
+			PromptFilterLogMatches:            true,
+			PromptFilterMaxTextLength:         81920,
+			PromptFilterCustomPatterns:        "[]",
+			PromptFilterDisabledPatterns:      "[]",
+			ClientCompatMode:                  proxy.ClientCompatModePreserve,
+			CodexMinCLIVersion:                "0.170.0",
+			UsageLogMode:                      database.UsageLogModeFull,
+			UsageLogBatchSize:                 200,
+			UsageLogFlushIntervalSeconds:      5,
+			StreamFlushPolicy:                 proxy.StreamFlushPolicyImmediate,
+			StreamFlushIntervalMS:             20,
+			FirstTokenMode:                    proxy.FirstTokenModeLoose,
+			FirstTokenTimeoutSeconds:          0,
+			BillingTierPolicy:                 proxy.NormalizeBillingTierPolicy(os.Getenv("CODEX_BILLING_TIER_POLICY")),
+			ImageStorageConfig:                "{}",
+			PublicKeyUsagePageEnabled:         true,
+			PublicImageStudioPageEnabled:      true,
+			ShowUpstreamModelMismatch:         true,
+			CodexWSHideUpstreamErrors:         true,
+			CodexWSSilentRetryEnabled:         true,
+			CodexWSSilentMaxRetries:           2,
+			CodexWSStatelessSlots:             proxy.DefaultRuntimeSettings().CodexWSStatelessSlots,
+			CodexWSDownstreamKeepaliveSlots:   database.DefaultCodexWSDownstreamKeepaliveSlots,
+			CodexContinueMaxRounds:            8,
+			AutoPause5hGuardBandPercent:       5,
+			AutoPause5hGuardConcurrency:       1,
+			SmartPacingMinConcurrency:         1,
+			SmartPacingWindows:                "5h,7d",
+			AutoResetCreditsBeforeExpiryMin:   60,
+			UTLSShutdownTimeoutMinutes:        30,
 			UsageProbeResponsesFallbackEnabled: true,
-			RecoveryProbeIntervalMinutes:       30,
-			LazyMode:                           false,
-			PgMaxConns:                         50,
-			RedisPoolSize:                      30,
-			PromptFilterMode:                   recommendedPromptFilter.Mode,
-			PromptFilterThreshold:              recommendedPromptFilter.Threshold,
-			PromptFilterStrictThreshold:        recommendedPromptFilter.StrictThreshold,
-			PromptFilterStrictTerminalEnabled:  recommendedPromptFilter.StrictTerminalEnabled,
-			PromptFilterAdvancedConfig:         promptfilter.MarshalAdvancedConfig(recommendedPromptFilter.Advanced),
-			PromptFilterLogMatches:             true,
-			PromptFilterMaxTextLength:          81920,
-			PromptFilterCustomPatterns:         "[]",
-			PromptFilterDisabledPatterns:       "[]",
-			ClientCompatMode:                   proxy.ClientCompatModePreserve,
-			CodexMinCLIVersion:                 "0.160.0",
-			UsageLogMode:                       database.UsageLogModeFull,
-			UsageLogBatchSize:                  200,
-			UsageLogFlushIntervalSeconds:       5,
-			StreamFlushPolicy:                  proxy.StreamFlushPolicyImmediate,
-			StreamFlushIntervalMS:              20,
-			FirstTokenMode:                     proxy.FirstTokenModeLoose,
-			FirstTokenTimeoutSeconds:           0,
-			BillingTierPolicy:                  proxy.NormalizeBillingTierPolicy(os.Getenv("CODEX_BILLING_TIER_POLICY")),
-			ImageStorageConfig:                 "{}",
-			PublicKeyUsagePageEnabled:          true,
-			PublicImageStudioPageEnabled:       true,
-			CodexWSHideUpstreamErrors:          true,
-			CodexWSSilentRetryEnabled:          true,
-			CodexWSSilentMaxRetries:            2,
 			CodexFastModelAliasEnabled:         true,
 			CodexReasoningEffortAliasEnabled:   true,
 			CodexFastTierInterceptEnabled:      false,
 			CodexWSSizeRouterEnabled:           true,
 			CodexWSBusyAcquireMaxWaitSec:       30,
 			CodexWSBusyPatienceSec:             2,
-			CodexContinueMaxRounds:             8,
 			CodexCLIVersionSyncEnabled:         true,
 			CodexCLIVersionSyncIntervalHours:   12,
-			AutoPause5hGuardBandPercent:        5,
-			AutoPause5hGuardConcurrency:        1,
-			SmartPacingMinConcurrency:          1,
-			SmartPacingWindows:                 "5h,7d",
-			AutoResetCreditsBeforeExpiryMin:    60,
-			UTLSShutdownTimeoutMinutes:         30,
-			ShowUpstreamModelMismatch:          true,
-			CodexWSStatelessSlots:              proxy.DefaultRuntimeSettings().CodexWSStatelessSlots,
-			CodexWSDownstreamKeepaliveSlots:    database.DefaultCodexWSDownstreamKeepaliveSlots,
 		}
 	} else {
 		log.Printf("已加载持久化业务设置: ProxyURL=%s, MaxConcurrency=%d, GlobalRPM=%d, PgMaxConns=%d, RedisPoolSize=%d",
@@ -272,6 +279,13 @@ func main() {
 		}
 	}
 	antigravityCfgCancel()
+	kiroCfgCtx, kiroCfgCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if kiroSettings, err := db.LoadKiroSettings(kiroCfgCtx); err != nil {
+		log.Printf("加载 Kiro 渠道设置失败(按默认值运行): %v", err)
+	} else {
+		admin.ApplyKiroSettings(kiroSettings)
+	}
+	kiroCfgCancel()
 
 	appliedResponseCache := proxy.GetResponseCacheAppliedConfig()
 	log.Printf(
@@ -444,6 +458,7 @@ func main() {
 	adminHandler.StartAutoResetCredits(backgroundCtx)
 	adminHandler.StartAutoActivate5hWindow(backgroundCtx)
 	adminHandler.StartScheduledConnectionTests(backgroundCtx)
+	adminHandler.StartKiroSync(backgroundCtx)
 	// Grok 账号状态定期探测（默认关，由 grok 系统设置开关/间隔控制）
 	adminHandler.StartGrokStatusProbe(backgroundCtx)
 	// 官方结算用量按天快照：上游只保留 7 天，不落库就永久丢失，长期历史全靠这个任务。
@@ -504,6 +519,9 @@ func main() {
 	deviceCfg := proxy.DeviceProfileConfigFromEnv(os.Getenv)
 	handler := proxy.NewHandler(store, db, cfg, deviceCfg)
 	handler.SetRuntimeCache(tc)
+	handler.StartPromptRequestRetention(backgroundCtx)
+	adminHandler.ConfigurePromptRequestRecords(cfg.PromptRequestRecording)
+	adminHandler.StartPromptTraceExport(backgroundCtx, cfg.PromptTraceExport)
 	defer handler.CloseAPIKeyAuthCache()
 	adminHandler.SetAPIKeyAuthCacheHandler(handler)
 
@@ -693,11 +711,12 @@ func main() {
 			return
 		}
 		c.JSON(200, gin.H{
-			"status":          "ok",
-			"build_version":   version.Current(),
-			"available":       available,
-			"total":           total,
-			"counts_complete": countsComplete,
+			"status":                         "ok",
+			"build_version":                  version.Current(),
+			"codex_identity_v2_from_unix_ms": proxy.CodexIdentityV2FromUnixMilli(),
+			"available":                      available,
+			"total":                          total,
+			"counts_complete":                countsComplete,
 		})
 	})
 
