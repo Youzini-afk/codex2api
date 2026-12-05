@@ -42,7 +42,7 @@ func (h *Handler) RecordModelRequest(c *gin.Context) {
 }
 
 func (h *Handler) promptRequestRecordingEnabled() bool {
-	return h != nil && h.db != nil && h.cfg != nil && h.cfg.PromptRequestRecording
+	return h != nil && h.db != nil && h.cfg != nil && h.store != nil && h.store.GetPromptFilterConfigSnapshot().RecordsRequests()
 }
 
 func (h *Handler) beginPromptRequest(c *gin.Context, body []byte, contentType, transport string) func(int) {
@@ -51,24 +51,30 @@ func (h *Handler) beginPromptRequest(c *gin.Context, body []byte, contentType, t
 	c.Set(promptRequestRecordID, int64(0))
 	c.Set(promptRequestAction, "")
 	endpoint := c.Request.URL.Path
+	chat := database.IsPromptRequestChat(endpoint, transport)
+	keyID := requestAPIKeyID(c)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
 	id, err := h.db.InsertPromptRequest(ctx, database.PromptRequestBody{
 		PromptRequestRecord: database.PromptRequestRecord{
 			CreatedAt: time.Now().UTC(), Endpoint: endpoint, Transport: transport,
 			Model: gjson.GetBytes(body, "model").String(), APIKey: c.GetString(contextAPIKeyName),
 		},
+		APIKeyID:          keyID,
 		ContentType:       contentType,
 		Body:              body,
-		ConversationScope: database.PromptRequestConversationScope(body, requestAPIKeyID(c), endpoint, transport),
-		ConversationGroup: database.PromptRequestConversationGroup(body, requestAPIKeyID(c)),
+		ConversationScope: database.PromptRequestConversationScope(body, keyID, endpoint, transport),
+		ConversationGroup: database.PromptRequestConversationGroup(body, keyID),
 	})
 	cancel()
 	if err != nil {
 		log.Printf("[prompt-requests] could not persist request on %s: %T", c.FullPath(), err)
 		return func(int) {}
 	}
+	if id == 0 {
+		return func(int) {}
+	}
 	c.Set(promptRequestRecordID, id)
-	capture := &promptResponseCapture{chatReplyClassified: endpoint == "/v1/chat/completions" || endpoint == "/chat/completions"}
+	capture := &promptResponseCapture{chatReplyClassified: chat}
 	if h.cfg.PromptTraceExport.Enabled() {
 		capture.traceUsage = &promptRequestTraceUsage{}
 	}
@@ -93,18 +99,29 @@ func (h *Handler) beginPromptRequest(c *gin.Context, body []byte, contentType, t
 		c.Set(promptResponseCaptureKey, nil)
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
 		defer cancel()
-		response := capture.result(status, c.Request.Context().Err() != nil)
-		response.FinishedAt = &finishedAt
-		if capture.traceUsage != nil {
-			err := h.db.CompletePromptRequestTrace(ctx, id, action, status, response, finishedAt,
-				h.cfg.PromptTraceExport.Destination(), capture.traceUsage.snapshot())
-			if err == nil {
-				return
-			}
-			log.Printf("[prompt-requests] could not queue trace for request %d: %T", id, err)
+		if chat {
+			defer func() {
+				if err := h.db.IndexPromptRequestChat(ctx, id, body); err != nil {
+					log.Printf("[prompt-requests] chat replay indexing failed for request %d: %T", id, err)
+				}
+			}()
 		}
-		if err := h.db.SavePromptRequestResponse(ctx, id, response); err != nil {
-			log.Printf("[prompt-requests] could not persist response %d: %T", id, err)
+		// Keep the admitted request and its final status, but do not add a reply
+		// or enqueue a trace unless complete recording is still enabled.
+		if h.promptRequestRecordingEnabled() {
+			response := capture.result(status, c.Request.Context().Err() != nil)
+			response.FinishedAt = &finishedAt
+			if capture.traceUsage != nil {
+				err := h.db.CompletePromptRequestTrace(ctx, id, action, status, response, finishedAt,
+					h.cfg.PromptTraceExport.Destination(), capture.traceUsage.snapshot())
+				if err == nil {
+					return
+				}
+				log.Printf("[prompt-requests] could not queue trace for request %d: %T", id, err)
+			}
+			if err := h.db.SavePromptRequestResponse(ctx, id, response); err != nil {
+				log.Printf("[prompt-requests] could not persist response %d: %T", id, err)
+			}
 		}
 		if err := h.db.FinishPromptRequest(ctx, id, action, status); err != nil {
 			log.Printf("[prompt-requests] could not update request %d: %T", id, err)
@@ -142,6 +159,12 @@ func (h *Handler) StartPromptRequestRetention(ctx context.Context) {
 			cancelTasks()
 			if taskErr != nil && ctx.Err() == nil {
 				log.Printf("[prompt-requests] task replay indexing failed: %T", taskErr)
+			}
+			chatCtx, cancelChat := context.WithTimeout(ctx, time.Minute)
+			chatErr := h.db.IndexArchivedPromptRequestChats(chatCtx)
+			cancelChat()
+			if chatErr != nil && ctx.Err() == nil {
+				log.Printf("[prompt-requests] archived chat replay indexing failed: %T", chatErr)
 			}
 			purgeCtx, cancel := context.WithTimeout(ctx, time.Minute)
 			err := h.db.PurgeExpiredPromptRequests(purgeCtx, time.Now())

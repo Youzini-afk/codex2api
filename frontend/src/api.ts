@@ -1,6 +1,7 @@
 import { intelligenceQuery, type IntelligenceSettings, type IntelligenceAccount, type IntelligenceRun, type IntelligenceBar, type IntelligencePage } from './lib/intelligenceCheck.ts'
 import { qualityTestFilterQuery, type QualityTestJob, type QualityTestJobsFilter, type QualityTestJobsResponse, type QualityTestPrompt } from './lib/qualityTest.ts'
 import type {
+  SubscriptionStatus,
   AccountEventTrendPoint,
   AccountPortalAuthURLResponse,
   AccountPortalSubmitResponse,
@@ -71,6 +72,11 @@ import type {
   FetchOpenAIResponsesModelsResponse,
   CreateImageJobPayload,
   HealthResponse,
+  OpenCodeImportResponse,
+  OpenCodeMode,
+  OpenCodeModelPreviewRequest,
+  OpenCodeProtocolRule,
+  OpenCodeUsageSnapshot,
   ImageAssetsResponse,
   ImagePromptTemplate,
   ImageJobResponse,
@@ -109,6 +115,7 @@ import type {
   PromptFilterLog,
   PromptFilterLogsResponse,
   PromptRequestConversationPage,
+  PromptRequestKeyRecording,
   PromptRequestDetail,
   PromptRequestRoundPage,
   PromptRequestPage,
@@ -366,6 +373,14 @@ async function requestAccountPortal<T>(path: string, options: RequestInit = {}):
 }
 
 export interface PublicKeyUsageAccount {
+  updated_at?: string
+  using_credits?: boolean
+  limit_reason?: 'window_5h' | 'window_7d' | 'quota_paused' | 'quota_paused_5h' | 'quota_paused_7d' | 'rate_limited' | 'cooldown'
+  recovery_at?: string
+  subscription?: Pick<SubscriptionStatus, 'business_status' | 'plan' | 'expires_at' | 'days_remaining' | 'days_overdue' | 'auto_renew' | 'grace_until' | 'last_checked_at' | 'sync_state' | 'renewal_detected_at' | 'last_known_status' | 'timezone'>
+  usage_percent_spark?: number | null
+  usage_updated_at_spark?: string
+  reset_spark_at?: string
   id: number
   name: string
   email: string
@@ -380,7 +395,21 @@ export interface PublicKeyUsageAccount {
   usage_updated_at_5h?: string
   usage_updated_at_7d?: string
   reset_credits?: number
+  requests_5h?: number
+  requests_7d?: number
+  user_billed_5h?: number
+  user_billed_7d?: number
+  health_tier?: string
+  active_requests?: number
+  dynamic_concurrency_limit?: number
+  credits_valid?: boolean
+  credits_has_credits?: boolean
+  credits_unlimited?: boolean
+  credits_balance?: string | null
+  last_used_at?: string
+  created_at?: string
   reset_allowed: boolean
+  reauth_allowed?: boolean
 }
 
 async function requestAPIKeyUsage<T>(path: string, apiKey: string, options: RequestInit = {}): Promise<T> {
@@ -635,6 +664,8 @@ export const api = {
   setKeyUsageAccountPermissions: (id: number, data: { view_enabled: boolean; reset_enabled: boolean }) =>
     request<{ view_enabled: boolean; reset_enabled: boolean }>(`/key-usage-account-permissions/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   getPublicKeyUsageAccounts: (key: string, options: RequestInit = {}) => requestAPIKeyUsage<{ accounts: PublicKeyUsageAccount[]; groups: { id: number; name: string }[]; reset_enabled: boolean }>('/accounts', key, options),
+  startPublicAccountReauth: (key: string, id: number, signal?: AbortSignal) => requestAPIKeyUsage<{auth_url: string; session_id: string}>(`/accounts/${id}/reauth/start`, key, { signal, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
+  completePublicAccountReauth: (key: string, id: number, data: { session_id: string; code: string; state: string }, signal?: AbortSignal) => requestAPIKeyUsage<{id: number; reload_pending?: boolean}>(`/accounts/${id}/reauth/complete`, key, { signal, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
   resetPublicKeyUsageCredits: (key: string, id: number, requestID: string) => requestAPIKeyUsage<{ message: string; usage_refreshed: boolean }>(`/accounts/${id}/reset-credits`, key, { method: 'POST', headers: { 'Idempotency-Key': requestID } }),
   getBranding: () => requestPublic<SiteBranding>('/api/branding'),
   // 公开账号自助门户:生成 OpenAI 授权链接(无鉴权)。
@@ -985,6 +1016,80 @@ export const api = {
       method: 'POST',
       timeoutMs: 180_000,
     }),
+  fetchOpenCodeModels: (data: OpenCodeModelPreviewRequest, signal?: AbortSignal) =>
+    request<{ models: string[] }>('/accounts/opencode/models', { method: 'POST', body: JSON.stringify(data), signal }),
+  addOpenCodeAccount: (data: {
+    name?: string
+    email?: string
+    api_key: string
+    mode?: OpenCodeMode
+    base_url?: string
+    anthropic_base_url?: string
+    proxy_url?: string
+    models?: string[]
+    model_mapping?: string
+    protocol_rules?: OpenCodeProtocolRule[]
+    custom_headers?: Record<string, string>
+    auto_sync?: boolean
+  }) =>
+    request<{ id: number; name: string; mode: string; models: number; warnings?: string[] }>('/accounts/opencode', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 60_000,
+    }),
+  updateOpenCodeAccount: (
+    id: number,
+    data: {
+      name?: string
+      email?: string
+      api_key?: string
+      mode?: OpenCodeMode
+      base_url?: string
+      anthropic_base_url?: string
+      proxy_url?: string
+      models?: string[]
+      model_mapping?: string
+      protocol_rules?: OpenCodeProtocolRule[]
+      clear_protocol_rules?: boolean
+      custom_headers?: Record<string, string>
+    },
+  ) =>
+    request<{ id: number; updated: boolean }>(`/accounts/${id}/opencode`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+      timeoutMs: 30_000,
+    }),
+  importOpenCodeAccounts: (data: {
+    content: string | unknown
+    mode?: OpenCodeMode
+    base_url?: string
+    anthropic_base_url?: string
+    proxy_url?: string
+    auto_sync?: boolean
+  }) =>
+    request<OpenCodeImportResponse>('/accounts/opencode/import', {
+      method: 'POST',
+      body: JSON.stringify(data),
+      timeoutMs: 180_000,
+    }),
+  exportOpenCodeAccounts: (ids?: number[]) => {
+    const params = new URLSearchParams()
+    if (ids && ids.length > 0) params.set('ids', ids.join(','))
+    const qs = params.toString()
+    return requestNamedBlob(`/accounts/opencode/export${qs ? `?${qs}` : ''}`)
+  },
+  syncOpenCodeAccount: (id: number) =>
+    request<{ id: number; mode: string; models: string[]; usage?: OpenCodeUsageSnapshot; warnings?: string[] }>(
+      `/accounts/${id}/opencode/sync`,
+      { method: 'POST', timeoutMs: 60_000 },
+    ),
+  syncAllOpenCodeAccounts: () =>
+    request<{
+      total: number
+      succeeded: number
+      failed: number
+      results: Array<{ id: number; name: string; success: boolean; models?: number; error?: string; warnings?: string[] }>
+    }>('/accounts/opencode/sync', { method: 'POST', timeoutMs: 180_000 }),
   getKiroSettings: () => request<KiroSettings>('/settings/kiro'),
   updateKiroSettings: (patch: Partial<KiroSettings>) =>
     request<KiroSettings>('/settings/kiro', {
@@ -1059,12 +1164,12 @@ export const api = {
     request<import('./types').SubscriptionRefreshResponse>(`/accounts/${id}/subscription/refresh`, { method: 'POST', timeoutMs: 30_000 }),
   updateAccountScheduler: (id: number, data: UpdateAccountSchedulerRequest) =>
     request<MessageResponse>(`/accounts/${id}/scheduler`, { method: 'PATCH', body: JSON.stringify(data) }),
-  // 设置 OAuth 账号的支持模型白名单;空数组表示清空(该账号可调度所有模型)。返回归一化后的白名单。
+  // 清空 Codex 账号的显式白名单后使用其套餐默认规则。
   updateAccountModels: (id: number, models: string[]) =>
     request<{ models: string[] }>(`/accounts/${id}/models`, { method: 'PATCH', body: JSON.stringify({ models }) }),
-  // 拉取该账号真实的上游模型清单(slug 列表,不落库),供白名单编辑器合并使用。
+  // 自动同步模式适用且没有手工覆盖时，后端会同步保存并返回 saved=true。
   syncAccountModelsUpstream: (id: number) =>
-    request<{ models: string[] }>(`/accounts/${id}/models/sync-upstream`, { method: 'POST' }),
+    request<{ models: string[]; saved?: boolean }>(`/accounts/${id}/models/sync-upstream`, { method: 'POST' }),
   // 用账号自身凭据并发探测系统文本模型(已排除 image),返回确认可用的模型及每个模型的判定明细。只读不落库。
   probeAccountModels: (id: number) =>
     request<{
@@ -1199,7 +1304,7 @@ export const api = {
       body: JSON.stringify({ account_ids: ids }),
     }),
   getChannelTestSettings: () => request<ChannelTestSettingsResponse>('/settings/channel-tests'),
-  updateChannelTestSettings: (patch: Partial<Record<'antigravity' | 'claude' | 'kiro', Partial<ChannelTestSettings>>>) =>
+  updateChannelTestSettings: (patch: Partial<Record<'antigravity' | 'claude' | 'kiro' | 'opencode', Partial<ChannelTestSettings>>>) =>
     request<ChannelTestSettingsResponse>('/settings/channel-tests', {
       method: 'PUT',
       body: JSON.stringify(patch),
@@ -1256,7 +1361,8 @@ export const api = {
     request<MessageResponse>(`/prompt-filter/newapi-bindings/${apiKeyId}`, { method: 'DELETE' }),
   getOpsOverview: (signal?: AbortSignal) => request<OpsOverviewResponse>('/ops/overview', { signal }),
   getRuntimeStatus: () => request<RuntimeStatusResponse>('/runtime-status'),
-  getSystemUpdate: () => request<SystemUpdateInfo>('/system/update', { timeoutMs: 20_000 }),
+  getSystemUpdate: (options?: { force?: boolean }) =>
+    request<SystemUpdateInfo>(options?.force ? '/system/update?force=1' : '/system/update', { timeoutMs: 20_000 }),
   performSystemUpdate: () =>
     // 后端下载上游二进制最长约 10 分钟,客户端给到 11 分钟兜底:既不会误伤慢下载,
     // 又能保证请求最终有界返回,不会无限期卡在“更新中”。
@@ -1404,6 +1510,16 @@ export const api = {
     request<MessageResponse & { limits?: APIKeyLimits }>(`/keys/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   resetAPIKeyQuota: (id: number) =>
     request<MessageResponse>(`/keys/${id}/reset-quota`, { method: 'POST' }),
+  resetAPIKeyWeeklyQuota: (id: number, requestId: string) =>
+    request<MessageResponse & {
+      request_id: string
+      exempted_cost: number
+      reset_at: string
+      replayed: boolean
+    }>(`/keys/${id}/reset-weekly-quota`, {
+      method: 'POST',
+      body: JSON.stringify({ request_id: requestId }),
+    }),
   resetAllAPIKeyQuotas: () =>
     request<MessageResponse & { reset_count: number }>('/keys/reset-all-quotas', { method: 'POST' }),
   // 分组 / 账号维度限额的当前用量（issue #439）。
@@ -1519,14 +1635,21 @@ export const api = {
     request<PromptRequestConversationPage>(`/prompt-filter/request-conversations?before=${before}`, { signal }),
   listPromptRequestRounds: (id: number, before: number, signal?: AbortSignal) =>
     request<PromptRequestRoundPage>(`/prompt-filter/request-conversations/${id}?before=${before}`, { signal }),
-  listPromptRequestTasks: (id: number, before: number, signal?: AbortSignal) =>
-    request<PromptRequestTaskPage>(`/prompt-filter/request-conversations/${id}/tasks?before=${before}`, { signal }),
+  listPromptRequestTasks: (id: number, before: number, signal?: AbortSignal, live = false) =>
+    request<PromptRequestTaskPage>(`/prompt-filter/request-conversations/${id}/tasks?before=${before}${live ? '&live=1' : ''}`, { signal }),
   getPromptRequestTask: (id: number, signal?: AbortSignal) =>
     request<PromptRequestTaskDetail>(`/prompt-filter/request-tasks/${id}`, { signal }),
   updatePromptRequestRetention: (days: number) =>
     request<{ retention_days: number }>('/prompt-filter/requests/retention', {
       method: 'PUT',
       body: JSON.stringify({ retention_days: days }),
+    }),
+  getPromptRequestKeyExclusions: (signal?: AbortSignal) =>
+    request<{ keys: PromptRequestKeyRecording[] }>('/prompt-filter/requests/key-exclusions', { signal }),
+  updatePromptRequestKeyExclusions: (excludedKeyIDs: number[]) =>
+    request<{ keys: PromptRequestKeyRecording[] }>('/prompt-filter/requests/key-exclusions', {
+      method: 'PUT',
+      body: JSON.stringify({ excluded_key_ids: excludedKeyIDs }),
     }),
   getPromptRequest: (id: number, signal?: AbortSignal) =>
     request<PromptRequestDetail>(`/prompt-filter/requests/${id}`, { signal }),

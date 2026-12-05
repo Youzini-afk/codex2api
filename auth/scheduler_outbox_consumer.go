@@ -530,7 +530,10 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	}
 	dst.BaseURL = src.BaseURL
 	dst.APIKey = src.APIKey
-	dst.Models = cloneStringSlice(src.Models)
+	if src.CredentialGeneration > dst.CredentialGeneration || (src.CredentialGeneration == dst.CredentialGeneration && src.codexModelsRevision >= dst.codexModelsRevision) {
+		dst.Models = cloneStringSlice(src.Models)
+		dst.codexModelsSource, dst.codexModelsRevision = src.codexModelsSource, src.codexModelsRevision
+	}
 	dst.ModelMapping = src.ModelMapping
 	dst.CodexClientMetadataMode = src.CodexClientMetadataMode
 	dst.CodexPassthroughMode = src.CodexPassthroughMode
@@ -970,6 +973,10 @@ func (s *Store) applyStoreSystemSettings(settings *database.SystemSettings) erro
 
 	s.SetCodexForceWebsocket(settings.CodexForceWebsocket)
 	s.SetCodexOAuthKeepalive(settings.CodexOAuthKeepaliveEnabled)
+	s.SetClaudeOAuthKeepalive(settings.ClaudeOAuthKeepaliveEnabled)
+	s.SetCodexPlanModelAllowlists(settings.CodexPlanModelAllowlists)
+	s.SetCodexModelAutoSyncMode(settings.CodexModelAutoSyncMode)
+	s.SetDisableChatCompletions(settings.DisableChatCompletions)
 	s.SetCodexRequestCompression(settings.CodexRequestCompression)
 	s.SetCodexWSKeepaliveEnabled(settings.CodexWSKeepaliveEnabled)
 	s.SetCodexWSKeepaliveIntervalSec(settings.CodexWSKeepaliveIntervalSec)

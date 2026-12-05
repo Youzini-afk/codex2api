@@ -31,8 +31,11 @@ func TestAntigravityInteractionsHandlerReturnsCanonicalResponses(t *testing.T) {
 		if r.Header.Get("x-goog-api-key") != "google-api-key" {
 			t.Errorf("x-goog-api-key = %q", r.Header.Get("x-goog-api-key"))
 		}
-		if request["agent"] != antigravityInteractionsAgent {
-			t.Errorf("agent = %#v", request["agent"])
+		if request["model"] != "gemini-3.6-flash-low" {
+			t.Errorf("model = %#v", request["model"])
+		}
+		if agent, exists := request["agent"]; exists {
+			t.Errorf("model-based Interactions request included agent %#v", agent)
 		}
 		if stream, _ := request["stream"].(bool); stream {
 			w.Header().Set("Content-Type", "text/event-stream")

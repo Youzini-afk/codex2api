@@ -83,6 +83,7 @@ type RuntimeSettings struct {
 	CodexTelemetryTimingDebug bool
 	// CodexImagesMainModel 为空时沿用环境变量或内置生图文本驱动模型。
 	CodexImagesMainModel string
+	CodexImagesNativeEnabled bool
 	// ModelsListReadMaxBytes 是上游 /v1/models 与 Codex 模型清单成功响应的读取上限。
 	ModelsListReadMaxBytes int64
 	CodexForceWebsocket    bool // 强制 Codex 上游走 WebSocket（默认 false）
@@ -119,6 +120,9 @@ type RuntimeSettings struct {
 	// OverflowAutoCompact 上下文超窗时自动摘要旧轮次并重试一次（实验性，默认 false，issue #415）。
 	// 全局开关与 per-key limits.auto_compact_overflow 为「或」关系。
 	OverflowAutoCompact bool
+	// DisableChatCompletions 全局禁用 /v1/chat/completions（含 /chat/completions），默认 false（issue #807）。
+	// API Key 可通过 limits.chat_completions_policy（allow/block）单键覆盖。
+	DisableChatCompletions bool
 	// CompactViaResponses 把 /v1/responses/compact 对官方 Codex OAuth 账号的透传
 	// 改写为 /responses + compaction_trigger 的 body-signal 形态并聚合为一次性 JSON
 	// （上游已下线专用 compact 端点，默认 false）。中转账号不受影响。
@@ -360,6 +364,7 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 		next.CodexTelemetryEnabled = settings.CodexTelemetryEnabled
 		next.CodexTelemetryTimingDebug = settings.CodexTelemetryTimingDebug
 		next.CodexImagesMainModel = settings.CodexImagesMainModel
+		next.CodexImagesNativeEnabled = settings.CodexImagesNativeEnabled
 		next.StreamFlushPolicy = settings.StreamFlushPolicy
 		next.StreamFlushIntervalMS = settings.StreamFlushIntervalMS
 		next.FirstTokenMode = settings.FirstTokenMode
@@ -393,6 +398,7 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 		next.CodexOverloadPauseMinutes = settings.CodexOverloadPauseMinutes
 		next.CodexOverloadWindowMinutes = settings.CodexOverloadWindowMinutes
 		next.OverflowAutoCompact = settings.OverflowAutoCompactEnabled
+		next.DisableChatCompletions = settings.DisableChatCompletions
 		next.CompactViaResponses = settings.CompactViaResponsesEnabled
 		next.CodexPreflightSSEPassthrough = settings.CodexPreflightSSEPassthroughEnabled
 		next.FirstTokenExcludesWsAcquire = settings.FirstTokenExcludesWsAcquire

@@ -150,24 +150,27 @@ func (h *Handler) authorizeAdminRequest(c *gin.Context) (bool, string, string) {
 		return false, source, ""
 	}
 
+	method := "header"
 	if expiresAt, ok := h.validateAdminSession(c.Request, adminSecret); ok {
 		c.Set("admin_session_expires_at", expiresAt.Format(time.RFC3339))
-		return true, source, "session"
+		method = "session"
+	} else if !security.SecureCompare(adminKeyCandidate(c), adminSecret) {
+		return false, source, ""
 	}
+	if c.FullPath() == "/api/admin"+accountImportFolderRoute {
+		c.Set(accountImportOwnerKey, sha256.Sum256([]byte(adminSecret)))
+	}
+	return true, source, method
+}
 
-	adminKey := c.GetHeader("X-Admin-Key")
-	if adminKey == "" {
-		authHeader := c.GetHeader("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
-			adminKey = strings.TrimPrefix(authHeader, "Bearer ")
+func adminKeyCandidate(c *gin.Context) string {
+	key := c.GetHeader("X-Admin-Key")
+	if key == "" {
+		if bearer, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok {
+			key = bearer
 		}
 	}
-	adminKey = security.SanitizeInput(adminKey)
-	if security.SecureCompare(adminKey, adminSecret) {
-		return true, source, "header"
-	}
-
-	return false, source, ""
+	return security.SanitizeInput(key)
 }
 
 func (h *Handler) validateAdminSession(r *http.Request, adminSecret string) (time.Time, bool) {
@@ -190,7 +193,7 @@ func (h *Handler) GetAdminSessionStatus(c *gin.Context) {
 	}
 	if authenticated {
 		h.adminAuthThrottle.reset(c.ClientIP())
-	} else if source != "disabled" && (c.GetHeader("X-Admin-Key") != "" || strings.HasPrefix(c.GetHeader("Authorization"), "Bearer ")) {
+	} else if source != "disabled" && adminKeyCandidate(c) != "" {
 		if writeAdminAuthRetry(c, h.adminAuthThrottle.recordFailure(c.ClientIP(), time.Now())) {
 			return
 		}

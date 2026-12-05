@@ -160,13 +160,13 @@ func selectionOptionsForRequestWithProvider(c *gin.Context, model string, policy
 // selectionOptionsForCandidatePool 组装选号上下文，并由入口声明候选池是否已显式排除
 // Antigravity 账号（antigravityExcluded）。
 //
-// 排除时只保留 Policy、不带 Provider：这类入口（compact 执行器、native remote
+// 排除时保留模型和 Policy，不带 Provider：这类入口（compact 执行器、native remote
 // compaction）的候选只剩 Codex 官方与 relay 账号，而 Antigravity 渠道 Key 打到这些
 // 入口时 requestUpstreamChannel 仍是 antigravity，沿用请求渠道就会让 Store 侧对
 // Codex relay 候选套用 Antigravity 加权打分，并绕过 spread / HRW 一致哈希。
 func selectionOptionsForCandidatePool(c *gin.Context, model string, policy auth.DispatchPolicy, antigravityExcluded bool) auth.SelectionOptions {
 	if antigravityExcluded {
-		return auth.SelectionOptions{Policy: policy}
+		return auth.SelectionOptions{Model: strings.TrimSpace(model), Policy: policy}
 	}
 	return selectionOptionsForRequest(c, model, policy)
 }
@@ -524,9 +524,11 @@ func (h *Handler) applyUpstreamChannelFilterWithGate(c *gin.Context, effectiveMo
 		return combine(claudeChannelAccountFilterWithGate(effectiveModel, gate))
 	case database.UpstreamChannelKiro:
 		return combine(kiroChannelAccountFilterWithGate(effectiveModel, gate))
+	case database.UpstreamChannelOpenCode:
+		return combine(openCodeChannelAccountFilterWithGate(effectiveModel, gate))
 	case database.UpstreamChannelCodex:
 		return func(account *auth.Account) bool {
-			if account == nil || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsClaudeOAuth() || account.IsKiro() {
+			if account == nil || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsClaudeOAuth() || account.IsKiro() || account.IsOpenCode() {
 				return false
 			}
 			return filter == nil || filter(account)
@@ -615,9 +617,9 @@ func accountFilterForResponsesModelWithGate(originalModel string, effectiveModel
 func accountFilterForCompactResponsesModelWithOriginal(originalModel string, effectiveModel string, allowCodexAccounts bool) auth.AccountFilter {
 	inner := accountFilterForInlineCompactionModelWithOriginal(originalModel, effectiveModel, allowCodexAccounts)
 	return func(account *auth.Account) bool {
-		// The dedicated compact executor has no Grok or Kiro adapter. Inline compaction
+		// The dedicated compact executor has no Grok, Kiro, or OpenCode adapter. Inline compaction
 		// on ordinary Responses has a separate provider capability boundary.
-		return account != nil && !account.IsGrokAPI() && !account.IsKiro() && inner(account)
+		return account != nil && !account.IsGrokAPI() && !account.IsKiro() && !account.IsOpenCode() && inner(account)
 	}
 }
 
@@ -699,6 +701,9 @@ func relayAccountSupportsModel(account *auth.Account, model string) bool {
 	if account.IsKiro() {
 		return kiroAccountSupportsModel(account, model)
 	}
+	if account.IsOpenCode() {
+		return openCodeAccountSupportsModel(account, model)
+	}
 	if account.IsAntigravityAPI() {
 		if !account.AntigravityDispatchEnabled() {
 			return false
@@ -761,8 +766,11 @@ func (h *Handler) modelSupportedByAccountMapping(model string) bool {
 			}
 			continue
 		}
-		// Kiro 账号直接服务自己目录里的模型（含 claude-*），不需要先配映射。
+		// Kiro / OpenCode 账号直接服务自己目录里的模型，不需要先配映射。
 		if account.IsKiro() && kiroAccountSupportsModel(account, model) {
+			return true
+		}
+		if account.IsOpenCode() && openCodeAccountSupportsModel(account, model) {
 			return true
 		}
 		mappedModel, ok := resolveAccountModelMapping(account, model)
@@ -966,12 +974,20 @@ func usageLogErrorMessageImpl(statusCode int, body []byte, trustedText bool) str
 		message = raw
 	}
 
-	parts := make([]string, 0, 3)
+	rpcStatus, rpcDetails := formatGoogleRPCErrorSummary(statusCode, body)
+	if errType == "" && rpcStatus != "" {
+		errType = rpcStatus
+	}
+
+	parts := make([]string, 0, 4)
 	if code != "" {
 		parts = append(parts, code)
 	}
 	if errType != "" && errType != code {
 		parts = append(parts, errType)
+	}
+	if rpcDetails != "" {
+		parts = append(parts, rpcDetails)
 	}
 	parts = append(parts, message)
 	return security.SafeTruncate(security.SanitizeLog(strings.Join(parts, " · ")), 600)
@@ -1717,6 +1733,8 @@ func (h *Handler) logUsage(input *database.UsageLogInput) {
 					input.Channel = database.UpstreamChannelClaude
 				case acc.IsKiro():
 					input.Channel = database.UpstreamChannelKiro
+				case acc.IsOpenCode():
+					input.Channel = database.UpstreamChannelOpenCode
 				}
 			}
 		}
@@ -3386,7 +3404,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1.Use(auth)
 	v1.POST("/prompt-filter/newapi/verify", h.VerifyNewAPIPolicyHandshake)
 	v1.POST("/codex/task-replays", h.recordPromptTaskClient)
-	v1.POST("/chat/completions", h.RecordModelRequest, h.ChatCompletions)
+	v1.POST("/chat/completions", h.requireChatCompletionsAllowed, h.RecordModelRequest, h.ChatCompletions)
 	v1.POST("/responses", h.RecordModelRequest, h.Responses)
 	v1.GET("/responses", h.ResponsesWebSocket)
 	v1.GET("/realtime", h.RealtimeWebSocket)
@@ -3412,7 +3430,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1.GET("/live/:call_id", h.LiveSideband)
 
 	// 无前缀路由（兼容 base_url 已包含 /v1 的客户端）
-	r.POST("/chat/completions", auth, h.RecordModelRequest, h.ChatCompletions)
+	r.POST("/chat/completions", auth, h.requireChatCompletionsAllowed, h.RecordModelRequest, h.ChatCompletions)
 	r.POST("/responses", auth, h.RecordModelRequest, h.Responses)
 	r.GET("/responses", auth, h.ResponsesWebSocket)
 	r.GET("/realtime", auth, h.RealtimeWebSocket)
@@ -3626,15 +3644,57 @@ const (
 // 稳定错误码 ErrorCodeUpstreamStreamBreak，下游网关/客户端可据此自动重试。
 const upstreamStreamBreakMessage = "Upstream stream ended prematurely; safe to retry (status 502)"
 
+// responsesStreamBreakIdentity holds client-facing metadata from one Responses attempt.
+type responsesStreamBreakIdentity struct {
+	id    string
+	model string
+}
+
+func (i *responsesStreamBreakIdentity) observeRelayFrame(eventType string, data []byte, event gjson.Result) {
+	if !isPreContentLifecycleEvent(eventType) && eventType != "response.queued" {
+		return
+	}
+	// The relay drops the event name and emits just one data: prefix.
+	if kind := event.Get("type"); kind.Type != gjson.String || strings.TrimSpace(kind.Str) != eventType {
+		return
+	}
+	if bytes.IndexAny(bytes.TrimRight(data, " \t\r\n"), "\r\n") >= 0 || !gjson.ValidBytes(data) {
+		return
+	}
+	response := event.Get("response")
+	if object := response.Get("object"); object.Exists() && object.String() != "response" {
+		return
+	}
+	if id := response.Get("id"); id.Type == gjson.String && strings.TrimSpace(id.Str) != "" {
+		if i.id != "" && i.id != id.Str {
+			return
+		}
+		i.id = id.Str
+	}
+	if model := response.Get("model"); i.model == "" && model.Type == gjson.String && strings.TrimSpace(model.Str) != "" {
+		i.model = model.Str
+	}
+}
+
 // writeResponsesStreamBreakEvent 在已写出正文的 Responses SSE 流上合成
 // response.failed 终止事件。首包后断流无法整段静默重试，又不能让 SSE 静默
 // EOF——下游会把截断响应当正常 200 收尾，既无从感知失败也无从重试
 // (issue #473)。不发 response.completed，避免截断响应被当成功计费。
 func writeResponsesStreamBreakEvent(w *streamFlushWriter) error {
+	return writeResponsesStreamBreakEventWithIdentity(w, responsesStreamBreakIdentity{})
+}
+
+func writeResponsesStreamBreakEventWithIdentity(w *streamFlushWriter, identity responsesStreamBreakIdentity) error {
 	payload := []byte(fmt.Sprintf(
 		`{"type":"response.failed","response":{"created_at":%d,"status":"failed","error":{"code":"%s","message":"%s"}}}`,
 		time.Now().Unix(), ErrorCodeUpstreamStreamBreak, upstreamStreamBreakMessage,
 	))
+	if identity.id != "" {
+		payload = jsonbody.SetString(payload, "response.id", identity.id)
+	}
+	if identity.model != "" {
+		payload = jsonbody.SetString(payload, "response.model", identity.model)
+	}
 	if err := w.WriteSSEData(payload); err != nil {
 		return err
 	}
@@ -3703,7 +3763,7 @@ func isRetryableStatus(code int) bool {
 
 func shouldRetryHTTPStatus(statusCode int, body []byte, generalRetries *int, rateLimitRetries *int, maxGeneralRetries, maxRateLimitRetries int, policies ...database.ContinuousRetryPolicy) bool {
 	policy := continuousRetryPolicyForCall(policies)
-	if isExplicitUpstreamCyberPolicy(body) {
+	if isExplicitUpstreamCyberPolicy(body) || isInvalidInputImagePayload(body) {
 		return false
 	}
 	if isExplicitUpstreamSafetyPolicy(body) && !policy.CatchesAllUpstreamFailures() {
@@ -3756,7 +3816,7 @@ func shouldRetryRequestError(err error, generalRetries *int, maxGeneralRetries i
 // ErrUpstream(0, ..., cause) for failures from http.Client.Do; those remain
 // retryable even though a status-less Error cannot set Retryable by status.
 func isRetryableRequestError(err error) bool {
-	if err == nil {
+	if err == nil || isInvalidInputImageRequestError(err) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
@@ -4795,6 +4855,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					AccountID: account.ID(), AttemptIndex: attempt + 1,
 				}))
 				decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+				logAntigravityRateLimitDiagnostics("/v1/responses", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
 				shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 				usageTiers := resolveUsageServiceTiers("", serviceTier)
 				h.logUsageForRequest(c, &database.UsageLogInput{
@@ -5029,6 +5090,10 @@ func (h *Handler) Responses(c *gin.Context) {
 				streamWriter.diag = streamDiag
 				clientGone := false
 				var pendingFirstTokenEvents bytes.Buffer
+				// A private retry replay can count writes that never reach the client.
+				trackStreamIdentity := streamAttempt == nil && account.IsOpenAIResponsesAPI() && !useWebsocket
+				var streamBreakIdentity responsesStreamBreakIdentity
+				var queuedSSEBytes, idAt, modelAt int64
 				emptyIncomplete := &emptyIncompleteTracker{}
 				readErr = readSSEStreamWithContinuousRetryKeepalive(readCtx, resp.Body, func(sseEvent string, data []byte) bool {
 					// [OutputGuard 前置检查] 必须早于 provenance/usage 记录、事件重写、
@@ -5131,7 +5196,21 @@ func (h *Handler) Responses(c *gin.Context) {
 						// 首包前静默换号分支。必须写出时改写降载码为客户端可重试码。
 						shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, preflightPassthrough) ||
 							(!contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy))
-						wrote, err := writeDeferredSSEData(streamWriter, &pendingFirstTokenEvents, sanitizeCapacityShedEventForClient(eventType, data), shouldDefer)
+						data = sanitizeCapacityShedEventForClient(eventType, data)
+						if trackStreamIdentity {
+							// Count framed bytes in writer order, including deferred or filtered bytes.
+							queuedSSEBytes += int64(len(sseDataPrefix) + len(data) + len(sseDataSuffix))
+							if idAt == 0 || modelAt == 0 {
+								streamBreakIdentity.observeRelayFrame(eventType, data, parsed)
+								if idAt == 0 && streamBreakIdentity.id != "" {
+									idAt = queuedSSEBytes
+								}
+								if modelAt == 0 && streamBreakIdentity.model != "" {
+									modelAt = queuedSSEBytes
+								}
+							}
+						}
+						wrote, err := writeDeferredSSEData(streamWriter, &pendingFirstTokenEvents, data, shouldDefer)
 						if err != nil {
 							writeErr = err
 							clientGone = true
@@ -5149,7 +5228,14 @@ func (h *Handler) Responses(c *gin.Context) {
 				// 已写正文后的上游断流：合成 response.failed 终态（code=
 				// upstream_stream_break），避免下游收到静默 EOF 的"假 200"(issue #473)。
 				if shouldWriteStreamBreakEvent(gotTerminal, wroteAnyBody, c.Request.Context().Err(), writeErr) {
-					if err := writeResponsesStreamBreakEvent(streamWriter); err != nil {
+					delivered := streamWriter.deliveredBytes()
+					if idAt > delivered {
+						streamBreakIdentity.id = ""
+					}
+					if modelAt > delivered {
+						streamBreakIdentity.model = ""
+					}
+					if err := writeResponsesStreamBreakEventWithIdentity(streamWriter, streamBreakIdentity); err != nil {
 						log.Printf("写入合成 response.failed 断流事件失败 (OpenAI Responses relay): %v", err)
 					}
 				}
@@ -7268,7 +7354,43 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 }
 
 // ChatCompletions 处理 OpenAI Chat Completions 请求，并在流式响应中发送协议保活。
+func (h *Handler) chatCompletionsAllowed(c *gin.Context) (bool, string) {
+	if row := apiKeyRowFromContext(c); row != nil {
+		switch row.Limits.ResolveChatCompletionsPolicy() {
+		case database.ChatCompletionsPolicyAllow:
+			return true, ""
+		case database.ChatCompletionsPolicyBlock:
+			return false, "/v1/chat/completions is disabled for this API key; please use /v1/responses instead"
+		}
+	}
+	if CurrentRuntimeSettings().DisableChatCompletions {
+		return false, "/v1/chat/completions is disabled; please use /v1/responses instead"
+	}
+	return true, ""
+}
+
+func (h *Handler) requireChatCompletionsAllowed(c *gin.Context) {
+	if allowed, msg := h.chatCompletionsAllowed(c); !allowed {
+		api.SendErrorWithStatus(c, api.NewAPIError(
+			api.ErrCodeInsufficientScope,
+			msg,
+			api.ErrorTypePermission,
+		), http.StatusForbidden)
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
 func (h *Handler) ChatCompletions(c *gin.Context) {
+	if allowed, msg := h.chatCompletionsAllowed(c); !allowed {
+		api.SendErrorWithStatus(c, api.NewAPIError(
+			api.ErrCodeInsufficientScope,
+			msg,
+			api.ErrorTypePermission,
+		), http.StatusForbidden)
+		return
+	}
 	// 1. 读取请求体
 	rawBody, err := readRawRequestBody(c)
 	if err != nil {
@@ -7752,6 +7874,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
 			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+			logAntigravityRateLimitDiagnostics("/v1/chat/completions", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
 			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
@@ -8181,9 +8304,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					}
 					finishReasonOverride = responsesIncompleteFinishReason(eventType,
 						parsed.Get("response.incomplete_details.reason").String())
-					// 从 response.output 提取 function_call 项。普通 function 的
-					// arguments 若被截断，整次上游响应按协议错误处理，不能把坏调用
-					// 返回并在下一轮继续污染历史。
+					// 已完成的调用必须含有效 JSON。长度截断时保留未写完的参数，
+					// 让客户端结合 finish_reason=length 识别这次截断。
 					var toolErr error
 					toolCalls, toolErr = ExtractToolCallsFromOutputValidated(restoreMissingResponseOutputsInEvent(data, outputCollector.Items()))
 					if toolErr != nil {
@@ -9014,6 +9136,9 @@ func (h *Handler) applyCooldownForModel(account *auth.Account, statusCode int, b
 	if account.IsKiro() {
 		return applyKiroCooldown(h.store, account, statusCode, body, model)
 	}
+	if account.IsOpenCode() {
+		return applyOpenCodeCooldown(h.store, account, statusCode, body, resp, model)
+	}
 	// Antigravity 401 is recovered by RefreshAntigravityAccount. Do not apply
 	// Codex subscription/payment semantics. 429/503 carry Google's structured
 	// quota status instead, which sizes the per-(account, model) cooldown from
@@ -9709,7 +9834,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 	// historical global list only for direct/internal calls that bypass the
 	// middleware (including older embedders); a real key always gets an
 	// isolated, read-only account snapshot.
-	if row := apiKeyRowFromContext(c); row != nil {
+	if row := h.modelDiscoveryKey(c); row != nil {
 		api.SendList(c, "list", collapseAntigravityModelChoices(h.scopedModels(ctx, row)))
 		return
 	}
@@ -9751,6 +9876,9 @@ func (h *Handler) supportedModelIDs(ctx context.Context) []string {
 			}
 			if account.IsKiro() {
 				declared = KiroAccountModelIDs(account)
+			}
+			if account.IsOpenCode() {
+				declared = OpenCodeAccountModelIDs(account)
 			}
 			// 未声明 models 白名单的 Grok 账号：补默认 Grok 模型集，让 grok-4.5 等
 			// 出现在 /v1/models（否则下游客户端拉不到可用的 Grok 模型名）。

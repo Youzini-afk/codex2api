@@ -17,11 +17,20 @@ import (
 	"strings"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 )
 
-func (h *Handler) ConfigurePromptRequestRecords(enabled bool) {
-	h.promptRequestRecording = enabled
+func (h *Handler) writePromptRequestHistory(c *gin.Context, response gin.H) {
+	var cfg promptfilter.Config
+	if h.store != nil {
+		cfg = h.store.GetPromptFilterConfigSnapshot()
+	}
+	response["enabled"] = cfg.RecordsRequests()
+	response["inspection_enabled"] = cfg.Enabled
+	response["record_scope"] = cfg.RecordScope()
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, response)
 }
 
 func (h *Handler) ListPromptRequests(c *gin.Context) {
@@ -42,11 +51,7 @@ func (h *Handler) ListPromptRequests(c *gin.Context) {
 		records = records[:pageSize]
 		next = records[pageSize-1].ID
 	}
-	c.Header("Cache-Control", "private, no-store")
-	c.JSON(http.StatusOK, gin.H{
-		"records": records, "next_before": next, "enabled": h.promptRequestRecording,
-		"retention_days": days,
-	})
+	h.writePromptRequestHistory(c, gin.H{"records": records, "next_before": next, "retention_days": days})
 }
 
 func (h *Handler) UpdatePromptRequestRetention(c *gin.Context) {
@@ -67,6 +72,37 @@ func (h *Handler) UpdatePromptRequestRetention(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, gin.H{"retention_days": input.Days})
+}
+
+func (h *Handler) GetPromptRequestKeyExclusions(c *gin.Context) {
+	keys, err := h.db.ListPromptRequestKeyRecording(c.Request.Context())
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, gin.H{"keys": keys})
+}
+
+func (h *Handler) UpdatePromptRequestKeyExclusions(c *gin.Context) {
+	var input struct {
+		ExcludedKeyIDs *[]int64 `json:"excluded_key_ids"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil || input.ExcludedKeyIDs == nil {
+		writeError(c, http.StatusBadRequest, "excluded_key_ids must be an array of API Key IDs")
+		return
+	}
+	keys, err := h.db.SetPromptRequestExcludedKeys(c.Request.Context(), *input.ExcludedKeyIDs)
+	if errors.Is(err, database.ErrInvalidPromptRequestKey) {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, gin.H{"keys": keys})
 }
 
 func (h *Handler) loadPromptRequest(c *gin.Context) (database.PromptRequestBody, bool) {
